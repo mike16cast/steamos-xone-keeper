@@ -1,0 +1,19 @@
+[Unit]
+Description=xone-keeper: keep the Xbox Wireless Adapter driver (xone) installed and working on SteamOS
+Documentation=https://github.com/mike16cast/steamos-xone-keeper https://github.com/dlundqvist/xone/issues/227
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/home/xone-keeper
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/home/xone-keeper/xone-keeper --ensure
+# Workaround from dlundqvist/xone#227: unload the dongle driver early in shutdown/reboot so
+# controllers power off cleanly and the adapter is not left stuck in a warm state.
+ExecStop=-/usr/bin/modprobe -r xone_dongle
+TimeoutStartSec=1500
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# xone-keeper: keep the xone driver for the Xbox Wireless Adapter working on SteamOS.
+#
+# SteamOS updates replace the system partition, which erases a DKMS-built xone driver,
+# its firmware and most /etc changes. This script runs at every boot (xone-keeper.service):
+# if the driver is missing for the running kernel it rebuilds it from a pinned xone commit,
+# then loads it and checks the adapter. Everything it needs lives in /home/xone-keeper,
+# which SteamOS updates do not touch.
+#
+#   xone-keeper --check      read-only status report (no root needed)
+#   xone-keeper --ensure     what the service runs at boot (root)
+#   xone-keeper --reset-usb  root: reset the adapter's USB controller, reload xone, verify
+#
+# https://github.com/mike16cast/steamos-xone-keeper   License: MIT
+set -uo pipefail
+
+BASE=${XK_BASE:-/home/xone-keeper}   # XK_* variables are test hooks only
+CONF=$BASE/xone-keeper.conf
+
+# ---- defaults (override in /home/xone-keeper/xone-keeper.conf) ----
+XONE_REPO=https://github.com/dlundqvist/xone
+XONE_PIN=19b408742c2055144f268bc47ed6544c81c97687   # dlundqvist/xone master, 2026-12-17 (v0.5.8-87)
+ADAPTER_PIDS="02e6 02fe 02f9 091e"                  # Microsoft vendor 045e; the adapters xone supports
+NO_LPM_PIDS="02fe"                                  # disable USB2 hardware LPM (dlundqvist/xone#227)
+USB_RESET_FALLBACK=0                                # 1 = reset the adapter's whole USB controller once if init fails
+MIN_FREE_KB=600000                                  # free space needed on / for build tools
+# -------------------------------------------------------------------
+
+if [ -f "$CONF" ] && [ "$(stat -c %u "$CONF")" = 0 ] && [ -z "$(find "$CONF" -perm /022)" ]; then
+    # shellcheck source=/dev/null
+    . "$CONF"
+fi
+
+SYS=${XK_SYSFS:-/sys}            # test hook
+SRC=$BASE/src/xone
+FWCACHE=$BASE/firmware
+PKGCACHE=$BASE/pkgcache
+LOGDIR=$BASE/logs
+STATE=$BASE/state
+VID=045e
+BLACKLIST=${XK_BLACKLIST:-/etc/modprobe.d/xone-blacklist.conf}   # test hook
+FWDIR=${XK_FWDIR:-/usr/lib/firmware}                             # test hook
+MODE=${1:---check}
+KVER=$(uname -r)
+
+say() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+
+find_dongle() {
+    local d pid
+    for d in "$SYS"/bus/usb/devices/*; do
+        [ -f "$d/idVendor" ] && [ -f "$d/idProduct" ] || continue
+        [ "$(cat "$d/idVendor")" = "$VID" ] || continue
+        pid=$(cat "$d/idProduct")
+        case " $ADAPTER_PIDS " in *" $pid "*) echo "$d"; return 0 ;; esac
+    done
+    return 1
+}
+
+dongle_pid() { cat "$1/idProduct"; }
+
+dongle_driver() {
+    local link="$1/$(basename "$1"):1.0/driver"
+    if [ -L "$link" ]; then basename "$(readlink -f "$link")"; else echo none; fi
+}
+
+module_ok() {
+    local vm
+    vm=$(modinfo -k "$KVER" -F vermagic xone_dongle 2>/dev/null) || return 1
+    [ "${vm%% *}" = "$KVER" ] || return 1
+    # rebuild when the pinned xone commit changes
+    [ "$(cat "$STATE/built-pin" 2>/dev/null)" = "$XONE_PIN" ]
+}
+
+fw_ok() {
+    local d pid
+    if d=$(find_dongle); then pid=$(dongle_pid "$d"); else pid=02fe; fi
+    [ -s "$FWDIR/xone_dongle_$pid.bin" ]
+}
+
+xone_errors_since() {
+    journalctl -k -b 0 --since "@$1" --no-pager 2>/dev/null |
+        grep -E 'xone.*(init radio failed|load firmware failed|control message failed|remove failed|switch failed)' || true
+}
+
+check() {
+    local rc=0 d drv errs
+    echo "== xone-keeper check ($(date '+%F %T %Z')) =="
+    echo "kernel: $KVER"
+    echo "pinned xone: $XONE_PIN (built: $(cat "$STATE/built-pin" 2>/dev/null || echo none))"
+    if module_ok; then echo "PASS xone_dongle is built for the running kernel ($(modinfo -k "$KVER" -F version xone_dongle 2>/dev/null))"
+    else echo "FAIL xone_dongle is missing for $KVER"; rc=1; fi
+    if fw_ok; then echo "PASS adapter firmware present"; else echo "FAIL adapter firmware missing"; rc=1; fi
+    if grep -qx 'blacklist mt76x2u' "$BLACKLIST" 2>/dev/null; then echo "PASS mt76x2u (Wi-Fi driver) blocked from the adapter"
+    else echo "FAIL $BLACKLIST missing"; rc=1; fi
+    if d=$(find_dongle); then
+        drv=$(dongle_driver "$d")
+        echo "adapter: $(basename "$d") $VID:$(dongle_pid "$d") driver=$drv usb2_lpm=$(cat "$d/power/usb2_hardware_lpm" 2>/dev/null || echo off/n-a)"
+        if [ "$drv" = xone-dongle ]; then echo "PASS adapter bound to xone-dongle"; else echo "FAIL adapter bound to $drv"; rc=1; fi
+    else
+        echo "FAIL no Xbox Wireless Adapter detected on USB"; rc=1
+    fi
+    errs=$(journalctl -k -b 0 --no-pager 2>/dev/null | grep -E 'xone.*(init radio failed|load firmware failed|control message failed)' | tail -5)
+    if [ -n "$errs" ]; then echo "WARN xone errors this boot:"; echo "$errs"; else echo "PASS no xone init errors this boot"; fi
+    if compgen -G "$SYS/bus/usb/drivers/xone-dongle/*/active_clients" >/dev/null; then
+        head -1 "$SYS"/bus/usb/drivers/xone-dongle/*/active_clients 2>/dev/null
+    fi
+    echo "service: $(systemctl is-enabled xone-keeper.service 2>/dev/null)/$(systemctl is-active xone-keeper.service 2>/dev/null)"
+    if [ "$rc" -eq 0 ]; then echo "CHECK PASS"; else echo "CHECK FAIL"; fi
+    return "$rc"
+}
+
+restore_readonly() {
+    if [ -e "$STATE/ro-was-enabled" ]; then
+        say "re-enabling SteamOS read-only mode"
+        steamos-readonly enable && rm -f "$STATE/ro-was-enabled"
+    fi
+}
+
+install_driver() {
+    local kpkg avail code i ro tmp f
+    say "driver missing for $KVER: rebuilding xone $XONE_PIN"
+
+    for i in $(seq 1 60); do
+        code=$(curl -s -o /dev/null --max-time 5 -w '%{http_code}' https://steamdeck-packages.steamos.cloud/ || true)
+        [ -n "$code" ] && [ "$code" != 000 ] && break
+        [ "$i" -eq 60 ] && { say "ERROR no network after 5 minutes"; return 1; }
+        sleep 5
+    done
+
+    avail=$(df --output=avail -k / | tail -1 | tr -d ' ')
+    if [ "$avail" -lt "$MIN_FREE_KB" ]; then say "ERROR only ${avail} KiB free on /"; return 1; fi
+
+    [ "$(git -C "$SRC" rev-parse HEAD 2>/dev/null)" = "$XONE_PIN" ] || { say "ERROR $SRC is not at the pinned commit"; return 1; }
+    [ -z "$(git -C "$SRC" status --porcelain 2>/dev/null)" ] || { say "ERROR $SRC has local changes"; return 1; }
+
+    kpkg=$(cat "/usr/lib/modules/$KVER/pkgbase") || { say "ERROR cannot read kernel pkgbase"; return 1; }
+
+    ro=$(steamos-readonly status 2>/dev/null || true)
+    if [ "$ro" = enabled ]; then
+        touch "$STATE/ro-was-enabled"
+        steamos-readonly disable || { say "ERROR could not disable read-only mode"; return 1; }
+    fi
+
+    if [ -e /var/lib/pacman/db.lck ] && ! pgrep -x pacman >/dev/null; then
+        say "removing stale pacman lock"; rm -f /var/lib/pacman/db.lck
+    fi
+
+    pacman-key --init && pacman-key --populate archlinux holo || { say "ERROR pacman keyring"; return 1; }
+    # No -y: use the package database shipped with this SteamOS build so headers match its kernel.
+    pacman -S --needed --noconfirm --cachedir "$PKGCACHE" base-devel dkms "$kpkg-headers" || { say "ERROR pacman install failed"; return 1; }
+    [ -d "/usr/lib/modules/$KVER/build" ] || { say "ERROR headers for $KVER not present after install"; return 1; }
+
+    if [ -s "$FWCACHE/SHA256SUMS" ] && (cd "$FWCACHE" && sha256sum -c --quiet SHA256SUMS); then
+        for f in "$FWCACHE"/xone_dongle_*.bin; do
+            [ -e "$FWDIR/$(basename "$f")" ] || install -m 644 "$f" "$FWDIR/"
+        done
+    fi
+
+    (cd "$SRC" && SUDO_USER=root ./install.sh) || { say "ERROR xone install.sh failed"; return 1; }
+    tmp=$(mktemp -d)
+    # Firmware is downloaded from Microsoft and is subject to Microsoft's Terms of Use.
+    (cd "$tmp" && bash "$SRC/install/firmware.sh" --skip-disclaimer) || { rm -rf "$tmp"; say "ERROR firmware install failed"; return 1; }
+    rm -rf "$tmp"
+    chmod 644 "$FWDIR"/xone_dongle_*.bin 2>/dev/null || true
+
+    (cd "$FWDIR" && cp -f xone_dongle_*.bin "$FWCACHE/" && cd "$FWCACHE" && chmod 644 xone_dongle_*.bin &&
+        sha256sum xone_dongle_*.bin > SHA256SUMS) || say "WARN could not refresh firmware cache"
+    rm -f "$PKGCACHE"/*.pkg.tar.* 2>/dev/null || true
+
+    echo "$XONE_PIN" > "$STATE/built-pin"
+    module_ok || { say "ERROR module still missing after install"; return 1; }
+    say "driver installed for $KVER"
+}
+
+write_config() {
+    local want q p add=""
+    want=$'blacklist xpad\nblacklist mt76x2u'
+    if [ "$(cat "$BLACKLIST" 2>/dev/null)" != "$want" ]; then
+        printf '%s\n' "$want" > "$BLACKLIST"
+        say "wrote $BLACKLIST"
+    fi
+    q=$(cat /sys/module/usbcore/parameters/quirks 2>/dev/null || true)
+    for p in $NO_LPM_PIDS; do
+        case ",$q," in *",$VID:$p:k,"*) ;; *) add="$add,$VID:$p:k" ;; esac
+    done
+    if [ -n "$add" ]; then
+        if [ -n "$q" ]; then q="$q$add"; else q=${add#,}; fi
+        echo "$q" > /sys/module/usbcore/parameters/quirks && say "usbcore quirks now '$q' (applies at next enumeration)"
+    fi
+}
+
+load_driver() {
+    local d i
+    lsmod | grep -q '^mt76x2u ' && { say "unloading mt76x2u"; modprobe -r mt76x2u; }
+    lsmod | grep -q '^xpad ' && { say "unloading xpad"; modprobe -r xpad; }
+    modprobe xone_dongle && modprobe xone_gip_gamepad || { say "ERROR modprobe xone failed"; return 1; }
+    for i in $(seq 1 15); do
+        d=$(find_dongle) && [ "$(dongle_driver "$d")" = xone-dongle ] && return 0
+        sleep 1
+    done
+    say "ERROR adapter not bound to xone-dongle"; return 1
+}
+
+healthy_since() {
+    local t0=$1 d errs
+    sleep 12
+    d=$(find_dongle) || { say "adapter not present"; return 1; }
+    [ "$(dongle_driver "$d")" = xone-dongle ] || { say "adapter bound to $(dongle_driver "$d")"; return 1; }
+    errs=$(xone_errors_since "$t0")
+    if [ -n "$errs" ]; then say "xone errors:"; echo "$errs"; return 1; fi
+    return 0
+}
+
+reset_usb() {
+    local d bus pci
+    d=$(find_dongle) || { say "adapter not present; cannot reset"; return 1; }
+    bus=$(cat "$d/busnum")
+    pci=$(basename "$(dirname "$(readlink -f "/sys/bus/usb/devices/usb$bus")")")
+    say "resetting xHCI controller $pci (USB bus $bus; other devices on it will reconnect)"
+    modprobe -r xone_dongle 2>/dev/null || true
+    echo "$pci" > /sys/bus/pci/drivers/xhci_hcd/unbind || return 1
+    sleep 3
+    echo "$pci" > /sys/bus/pci/drivers/xhci_hcd/bind || return 1
+    sleep 8
+}
+
+as_root() { [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)" >&2; exit 1; }; }
+
+open_log() {
+    mkdir -p "$LOGDIR" "$STATE"
+    LOG="$LOGDIR/ensure-$(date +%Y%m%d-%H%M%S).log"
+    exec > >(tee -a "$LOG") 2>&1
+    ls -1t "$LOGDIR"/ensure-*.log 2>/dev/null | tail -n +31 | xargs -r rm -f
+    say "mode=$MODE kernel=$KVER log=$LOG"
+}
+
+case "$MODE" in
+    --check)
+        check; exit $? ;;
+    --ensure)
+        as_root; open_log
+        restore_readonly
+        write_config
+        if ! module_ok || ! fw_ok; then
+            install_driver; rc=$?
+            restore_readonly
+            [ "$rc" -eq 0 ] || { say "RESULT FAIL (install)"; exit 1; }
+        fi
+        t0=$(date +%s)
+        load_driver || true
+        if healthy_since "$t0"; then say "RESULT PASS"; exit 0; fi
+        if [ "$USB_RESET_FALLBACK" = 1 ]; then
+            say "first init unhealthy; trying one USB controller reset"
+            t0=$(date +%s)
+            reset_usb && load_driver && healthy_since "$t0" && { say "RESULT PASS after USB reset"; exit 0; }
+        fi
+        say "RESULT FAIL (adapter did not initialize; unplug and replug it)"; exit 1 ;;
+    --reset-usb)
+        as_root; open_log; write_config
+        t0=$(date +%s)
+        reset_usb && load_driver && healthy_since "$t0" && { say "RESULT PASS"; exit 0; }
+        say "RESULT FAIL"; exit 1 ;;
+    --print-config)
+        printf 'XONE_REPO=%s\nXONE_PIN=%s\nADAPTER_PIDS=%s\nNO_LPM_PIDS=%s\nUSB_RESET_FALLBACK=%s\n' \
+            "$XONE_REPO" "$XONE_PIN" "$ADAPTER_PIDS" "$NO_LPM_PIDS" "$USB_RESET_FALLBACK"; exit 0 ;;
+    -h|--help)
+        sed -n '2,14p' "$0"; exit 0 ;;
+    *)
+        echo "usage: xone-keeper --check | --ensure | --reset-usb" >&2; exit 2 ;;
+esac

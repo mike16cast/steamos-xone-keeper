@@ -1,0 +1,18 @@
+# Optional settings for xone-keeper.
+# Copy to /home/xone-keeper/xone-keeper.conf (owned by root, not group/world-writable) to use it.
+
+# xone source and the exact commit to build. Change the commit to upgrade, then run:
+#   sudo systemctl restart xone-keeper.service
+#XONE_REPO=https://github.com/dlundqvist/xone
+#XONE_PIN=19b408742c2055144f268bc47ed6544c81c97687
+
+# Adapter USB product IDs to look for (vendor 045e).
+#ADAPTER_PIDS="02e6 02fe 02f9 091e"
+
+# Adapters that get USB 2.0 hardware LPM turned off (quirk 'k'). The evidence in
+# dlundqvist/xone#227 is for 02fe on a root port; add 02e6 only if you see the same detach loop.
+#NO_LPM_PIDS="02fe"
+
+# 1 = if the adapter still fails to initialize, reset its whole USB controller once.
+# Other devices on that controller (keyboard, Bluetooth) disconnect for a few seconds.
+#USB_RESET_FALLBACK=0
