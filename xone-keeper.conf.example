@@ -11,6 +11,7 @@
 
 # Adapters that get USB 2.0 hardware LPM turned off (quirk 'k'). The evidence in
 # dlundqvist/xone#227 is for 02fe on a root port; add 02e6 only if you see the same detach loop.
+# Set at runtime, so it takes effect only after the adapter is replugged (not at boot).
 #NO_LPM_PIDS="02fe"
 
 # 1 = if the adapter still fails to initialize, reset its whole USB controller once.
